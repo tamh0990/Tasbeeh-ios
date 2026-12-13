@@ -1,0 +1,91 @@
+# Codemagic CI for the native SwiftUI app (no Node, no CocoaPods, no Capacitor).
+#
+# ios-verify     : no Apple account needed. Compiles Debug + Release and runs the unit tests.
+#                  Run this first – it is the real proof that the project builds.
+# ios-app-store  : signed App Store build -> IPA -> TestFlight.
+#                  One-time setup (Codemagic UI): see README "Codemagic setup".
+
+workflows:
+  ios-verify:
+    name: iOS verify (build + tests, unsigned)
+    instance_type: mac_mini_m2
+    max_build_duration: 45
+    environment:
+      xcode: latest
+    triggering:
+      events:
+        - push
+        - pull_request
+    scripts:
+      - name: Toolchain
+        script: |
+          xcodebuild -version
+          xcrun simctl list runtimes
+
+      - name: Unit tests (Debug, iPhone simulator)
+        script: |
+          set -euo pipefail
+          SIM_ID=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)["devices"]
+          ios = sorted((k for k in data if "iOS" in k), reverse=True)
+          for runtime in ios:
+              for d in data[runtime]:
+                  if d["name"].startswith("iPhone"):
+                      print(d["udid"]); sys.exit()
+          ')
+          echo "Using simulator $SIM_ID"
+          xcodebuild test \
+            -project Tasbeeh.xcodeproj \
+            -scheme Tasbeeh \
+            -configuration Debug \
+            -destination "id=$SIM_ID" \
+            -resultBundlePath build/TestResults.xcresult \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Release build for device (unsigned)
+        script: |
+          set -euo pipefail
+          xcodebuild build \
+            -project Tasbeeh.xcodeproj \
+            -scheme Tasbeeh \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            CODE_SIGNING_ALLOWED=NO
+
+    artifacts:
+      - build/TestResults.xcresult
+      - /tmp/xcodebuild_logs/*.log
+
+  ios-app-store:
+    name: iOS App Store (TestFlight)
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    integrations:
+      app_store_connect: tesbeen-new
+    environment:
+      xcode: latest
+      ios_signing:
+        distribution_type: app_store
+        bundle_identifier: com.harbi.tasbeehapp
+    scripts:
+      - name: Use signing profiles
+        script: xcode-project use-profiles
+
+      - name: Build IPA
+        script: |
+          xcode-project build-ipa \
+            --project "Tasbeeh.xcodeproj" \
+            --scheme "Tasbeeh" \
+            --config "Release" \
+            --archive-xcargs "CURRENT_PROJECT_VERSION=$BUILD_NUMBER"
+
+    artifacts:
+      - build/ios/ipa/*.ipa
+      - /tmp/xcodebuild_logs/*.log
+      - $HOME/Library/Developer/Xcode/DerivedData/**/Build/**/*.dSYM
+
+    publishing:
+      app_store_connect:
+        auth: integration
+        submit_to_testflight: true
